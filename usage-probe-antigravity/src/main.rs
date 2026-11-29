@@ -130,14 +130,15 @@ impl Drop for RunDir {
 
 /// `agy -p /usage` in plan mode, from its own empty folder, so nothing in the
 /// caller's folder or an earlier run's is offered to it as a workspace.
-/// `AGY_CLI_DISABLE_AUTO_UPDATE=1`, as mahler-adapter sets it: without it
-/// each run spawns agy's background updater, which replaced the binary that
-/// mahler-adapter's proof binds (1.5.18 to 1.5.20, 28-29 Nov 2026) and
-/// cost Antigravity its forum seat until a new verify.
+/// `AGY_CLI_DISABLE_AUTO_UPDATE=true`: without it each run spawns agy's
+/// background updater, which replaced the binary that mahler-adapter's proof
+/// binds (1.5.18 to 1.5.20, 28-29 Nov 2026) and cost Antigravity its forum
+/// seat until a new verify. It must be `true`: with `1`, agy 1.5.20 still
+/// spawns the updater (nimbini, 12:17 29 Nov).
 fn run_agy(agy: &Path) -> Result<Run, String> {
     let workdir = RunDir::new()?;
     let mut cmd = masked_launch::harness_command(agy)?;
-    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     cmd.current_dir(&workdir.0).args([
         "-p",
         "/usage",

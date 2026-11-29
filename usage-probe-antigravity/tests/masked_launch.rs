@@ -42,7 +42,9 @@ fn the_read_starts_agy_through_the_launcher() {
 /// agy is told not to update itself: a run without the switch spawns agy's
 /// background updater, which replaced the binary that mahler-adapter's proof
 /// binds (1.5.18 to 1.5.20, 28-29 Nov 2026; order
-/// `antigravity-proof-repair-2026-11-29`).
+/// `antigravity-proof-repair-2026-11-29`). The value is `true`: agy 1.5.20
+/// still spawns its updater with `1` and logs "Auto-update disabled via
+/// environment variable" only for `true` (checked on nimbini, 12:18 29 Nov).
 #[test]
 fn agy_runs_with_auto_update_disabled() {
     let scratch = Scratch::new(env!("CARGO_TARGET_TMPDIR"), "antigravity-no-update");
@@ -57,7 +59,7 @@ fn agy_runs_with_auto_update_disabled() {
     let output = scratch.command(PROBE).output().unwrap();
 
     assert!(output.status.success(), "{}", said(&output));
-    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "update:1\n");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "update:true\n");
 }
 
 /// agy runs from a folder made new for that run, under `TMPDIR`, empty, and
