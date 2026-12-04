@@ -279,3 +279,79 @@ fn main() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_sound() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn bare_invocation_leaves_subcommand_none() {
+        let cli = Cli::try_parse_from(["usagewatch"]).unwrap();
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn refresh_with_probe_and_scheduled() {
+        let cli = Cli::try_parse_from([
+            "usagewatch",
+            "refresh",
+            "--probe",
+            "claude",
+            "--scheduled",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Refresh { probe, scheduled }) => {
+                assert_eq!(probe.as_deref(), Some("claude"));
+                assert!(scheduled);
+            }
+            _ => panic!("expected Command::Refresh"),
+        }
+    }
+
+    #[test]
+    fn refresh_defaults() {
+        let cli = Cli::try_parse_from(["usagewatch", "refresh"]).unwrap();
+        match cli.command {
+            Some(Command::Refresh { probe, scheduled }) => {
+                assert_eq!(probe, None);
+                assert!(!scheduled);
+            }
+            _ => panic!("expected Command::Refresh"),
+        }
+    }
+
+    #[test]
+    fn notify_dry_run() {
+        let cli = Cli::try_parse_from(["usagewatch", "notify", "--dry-run"]).unwrap();
+        match cli.command {
+            Some(Command::Notify { dry_run }) => assert!(dry_run),
+            _ => panic!("expected Command::Notify"),
+        }
+    }
+
+    #[test]
+    fn raw_requires_probe() {
+        let err = match Cli::try_parse_from(["usagewatch", "raw"]) {
+            Ok(_) => panic!("expected raw without --probe to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn raw_with_probe() {
+        let cli = Cli::try_parse_from(["usagewatch", "raw", "--probe", "claude"]).unwrap();
+        match cli.command {
+            Some(Command::Raw { probe }) => assert_eq!(probe, "claude"),
+            _ => panic!("expected Command::Raw"),
+        }
+    }
+}
