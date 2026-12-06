@@ -177,14 +177,7 @@ fn main() -> Result<()> {
 
                 // Capture before `append` takes ownership.
                 let side_effect = observation.side_effect();
-                let summary = match &observation.outcome {
-                    Outcome::Ok { resources, .. } => {
-                        format!("ok, {} resource(s)", resources.len())
-                    }
-                    Outcome::Failure { kind, message, .. } => {
-                        format!("{kind:?}: {}", message.chars().take(100).collect::<String>())
-                    }
-                };
+                let summary = outcome_summary(&observation.outcome);
 
                 // Record at most one consecutive skip per probe. A timer firing
                 // more often than a probe's interval would otherwise bury real
@@ -280,11 +273,28 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn outcome_summary(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Ok { resources, .. } => format!("ok, {} resource(s)", resources.len()),
+        Outcome::Failure { kind, message, .. } => {
+            let normalized = message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut chars = normalized.chars();
+            let head: String = chars.by_ref().take(100).collect();
+            if chars.next().is_some() {
+                format!("{kind:?}: {head}…")
+            } else {
+                format!("{kind:?}: {head}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
     use clap::CommandFactory;
+    use continuum_usage_core::envelope::{Facets, KindHint, Resource, SideEffect};
 
     #[test]
     fn cli_definition_is_sound() {
@@ -353,5 +363,114 @@ mod tests {
             Some(Command::Raw { probe }) => assert_eq!(probe, "claude"),
             _ => panic!("expected Command::Raw"),
         }
+    }
+
+    fn sample_resource() -> Resource {
+        Resource {
+            id: "res-1".into(),
+            label: "Sample".into(),
+            kind_hint: KindHint::Opaque,
+            facets: Facets::default(),
+            vendor_status: None,
+            vendor_representative: false,
+        }
+    }
+
+    #[test]
+    fn outcome_summary_ok_zero_resources() {
+        let outcome = Outcome::Ok {
+            side_effect: SideEffect::Passive,
+            cost: None,
+            resources: Vec::new(),
+            raw: None,
+        };
+        assert_eq!(outcome_summary(&outcome), "ok, 0 resource(s)");
+    }
+
+    #[test]
+    fn outcome_summary_ok_one_resource() {
+        let outcome = Outcome::Ok {
+            side_effect: SideEffect::Passive,
+            cost: None,
+            resources: vec![sample_resource()],
+            raw: None,
+        };
+        assert_eq!(outcome_summary(&outcome), "ok, 1 resource(s)");
+    }
+
+    #[test]
+    fn outcome_summary_short_failure_unchanged() {
+        let outcome = Outcome::Failure {
+            kind: FailureKind::NetworkFailure,
+            message: "timed out".into(),
+            raw: None,
+        };
+        assert_eq!(outcome_summary(&outcome), "NetworkFailure: timed out");
+    }
+
+    #[test]
+    fn outcome_summary_failure_exact_100_chars_no_ellipsis() {
+        let text = "a".repeat(100);
+        let outcome = Outcome::Failure {
+            kind: FailureKind::ProviderOutage,
+            message: text.clone(),
+            raw: None,
+        };
+        assert_eq!(outcome_summary(&outcome), format!("ProviderOutage: {text}"));
+    }
+
+    #[test]
+    fn outcome_summary_failure_101_chars_truncates_with_ellipsis() {
+        let outcome = Outcome::Failure {
+            kind: FailureKind::ProviderOutage,
+            message: "a".repeat(101),
+            raw: None,
+        };
+        assert_eq!(
+            outcome_summary(&outcome),
+            format!("ProviderOutage: {}…", "a".repeat(100))
+        );
+    }
+
+    #[test]
+    fn outcome_summary_failure_multibyte_chars_truncates_by_char_count() {
+        assert_eq!("é".len(), 2);
+        let outcome = Outcome::Failure {
+            kind: FailureKind::MalformedResponse,
+            message: "é".repeat(150),
+            raw: None,
+        };
+        assert_eq!(
+            outcome_summary(&outcome),
+            format!("MalformedResponse: {}…", "é".repeat(100))
+        );
+    }
+
+    #[test]
+    fn outcome_summary_failure_normalizes_whitespace() {
+        let outcome = Outcome::Failure {
+            kind: FailureKind::NetworkFailure,
+            message: "  \tline one\n\nline\t\ttwo   line three\r\n  ".into(),
+            raw: None,
+        };
+        assert_eq!(
+            outcome_summary(&outcome),
+            "NetworkFailure: line one line two line three"
+        );
+    }
+
+    #[test]
+    fn outcome_summary_failure_normalizes_before_truncating() {
+        let left = "a".repeat(50);
+        let right = "b".repeat(49);
+        let outcome = Outcome::Failure {
+            kind: FailureKind::ProviderOutage,
+            message: format!("  {left}   {right}  "),
+            raw: None,
+        };
+        assert_eq!(
+            outcome_summary(&outcome),
+            format!("ProviderOutage: {left} {right}")
+        );
     }
 }
