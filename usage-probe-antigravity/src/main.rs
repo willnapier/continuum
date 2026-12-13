@@ -27,10 +27,9 @@
 //!   Missing accounting is refused, not assumed zero. This detects a model
 //!   turn *after* it happened; it cannot prevent the first one if a later
 //!   `agy` starts sending `/usage` to the model. That is a stated limit.
-//! - **Every bucket must read.** One unreadable bucket (a fraction outside
-//!   0..=1, a missing field, a bucket that is not an object) fails the whole
-//!   reading. Dropping it would hide exactly the limit it measures, and the
-//!   other rows would read as a complete, healthy account.
+//! - **Keep every bucket.** An omitted fraction means unavailable (agy
+//!   1.5.28). Full buckets can omit their reset (observed on 1.5.30).
+//!   Invalid values or a reading with no figures fail the whole reading.
 //!
 //! On Linux `agy` starts through the mask launcher `ai-masked`
 //! (`continuum_usage_core::masked_launch`, `~/Assistants/shared/AI-FOOTING-MASK.md`),
@@ -290,23 +289,37 @@ fn resources_from(reply: &Value, now: i64) -> Result<Vec<Resource>, String> {
     if resources.is_empty() {
         return Err("agy /usage reply holds no limit buckets".into());
     }
+    if resources.iter().all(|r| r.facets.utilization.is_none()) {
+        return Err("agy /usage reply has no remaining figures".into());
+    }
     Ok(resources)
 }
 
 fn bucket_resource(group_name: &str, bucket: &Value, now: i64) -> Result<Resource, String> {
     let id = bucket.get("id").and_then(Value::as_str).ok_or("no id")?;
-    let remaining = bucket.get("remaining_fraction").and_then(Value::as_f64).ok_or("no remaining_fraction")?;
-    // Refuse, do not clamp: a percentage arriving here (97.12) is a scale
-    // change, not a reading.
-    if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) {
-        return Err(format!("remaining_fraction {remaining} outside 0..=1"));
-    }
+    // Only omission means unavailable. A reported zero is exhausted.
+    let remaining = match bucket.get("remaining_fraction") {
+        None => None,
+        Some(value) => {
+            let fraction = value.as_f64().ok_or("non-numeric remaining_fraction")?;
+            if !(0.0..=1.0).contains(&fraction) {
+                return Err(format!("remaining_fraction {fraction} outside 0..=1"));
+            }
+            Some(fraction)
+        }
+    };
     let window = bucket.get("window").and_then(Value::as_str);
     let window_secs = window.and_then(window_secs);
-    let reset_time = bucket.get("reset_time").and_then(Value::as_str).ok_or("no reset_time")?;
-    let resets_at = chrono::DateTime::parse_from_rfc3339(reset_time)
-        .map_err(|e| format!("reset_time {reset_time:?}: {e}"))?
-        .timestamp();
+    let reset = match bucket.get("reset_time") {
+        None if remaining.is_none() || remaining == Some(1.0) => None,
+        None => return Err("no reset_time".into()),
+        Some(value) => {
+            let time = value.as_str().ok_or("non-string reset_time")?;
+            let parsed = chrono::DateTime::parse_from_rfc3339(time)
+                .map_err(|e| format!("reset_time {time:?}: {e}"))?;
+            Some(parsed.timestamp())
+        }
+    };
 
     // A window nobody has used reports its reset as "now + window", which
     // moves with every read (23 Nov 2026). The same reading also fits a window
@@ -315,26 +328,32 @@ fn bucket_resource(group_name: &str, bucket: &Value, now: i64) -> Result<Resourc
     // therefore uncertain: it is not passed on (core matches windows on
     // `resets_at`, so a moving one would start a new window at every read, and
     // it may not be a deadline), and whether surplus perishes is left unknown.
-    let reset_uncertain = remaining == 1.0
-        && window_secs.is_some_and(|w| (resets_at - (now + w)).abs() <= NOT_STARTED_SLACK_SECS);
+    let resets_at = reset.filter(|&time| {
+        !(remaining == Some(1.0)
+            && window_secs.is_some_and(|w| (time - (now + w)).abs() <= NOT_STARTED_SLACK_SECS))
+    });
 
     Ok(Resource {
         id: format!("antigravity-{id}"),
         label: format!("{} ({})", short_group(group_name), window_label(window, window_secs)),
         kind_hint: KindHint::ResetWindow,
         facets: Facets {
-            utilization: Some(1.0 - remaining),
-            resets_at: (!reset_uncertain).then_some(resets_at),
+            utilization: remaining.map(|fraction| 1.0 - fraction),
+            resets_at,
             window_secs,
             // A started window "will fully refresh" at its reset (the vendor's
             // own bucket description): the fraction returns to 1, so what was
             // not spent is not carried over. That is `USAGEWATCH.md`'s
             // `Some(true)`, surplus lost at the reset. With the reset
             // uncertain, it is unknown: `None`, rendered "?".
-            expires_unused: (!reset_uncertain).then_some(true),
+            expires_unused: resets_at.map(|_| true),
             ..Default::default()
         },
-        vendor_status: reset_uncertain.then(|| "reset uncertain".to_string()),
+        vendor_status: match (remaining, resets_at) {
+            (None, _) => Some("agy gave no remaining figure".into()),
+            (_, None) => Some("reset uncertain".into()),
+            _ => None,
+        },
         vendor_representative: id == REPRESENTATIVE_BUCKET,
     })
 }
@@ -389,6 +408,8 @@ mod tests {
     /// A real reply, captured 23 Nov 2026 12:15:36 UTC from agy 1.5.15. The
     /// Claude/GPT buckets were unused: their reset is that moment + window.
     const REAL: &str = include_str!("../tests/fixtures/usage-2026-11-23.json");
+    // 1.5.30 shape, invented timestamps and no account or conversation data.
+    const NEW: &str = include_str!("../tests/fixtures/usage-1.5.30.json");
     fn captured_at() -> i64 {
         chrono::DateTime::parse_from_rfc3339("2026-11-23T12:15:36Z").unwrap().timestamp()
     }
@@ -412,6 +433,92 @@ mod tests {
         match &obs.outcome {
             Outcome::Failure { kind, message, .. } => (kind.clone(), message.clone()),
             Outcome::Ok { .. } => panic!("expected a failure"),
+        }
+    }
+
+    #[test]
+    fn agy_1530_omits_resets_on_full_buckets() {
+        let obs = read(NEW);
+        let rs = resources(&obs);
+        assert_eq!(rs.len(), 4);
+        assert!(rs[0].facets.resets_at.is_some());
+        for r in &rs[2..] {
+            assert_eq!(r.facets.utilization, Some(0.0));
+            assert_eq!(r.facets.resets_at, None);
+            assert_eq!(r.facets.expires_unused, None);
+            assert_eq!(r.vendor_status.as_deref(), Some("reset uncertain"));
+        }
+    }
+
+    #[test]
+    fn agy_1528_omitted_fraction_is_unavailable() {
+        // The release note describes this omission. The captured reply had all four.
+        let mut reply: Value = serde_json::from_str(NEW).unwrap();
+        let buckets = &mut reply["command"]["data"]["groups"][0]["buckets"];
+        buckets[0].as_object_mut().unwrap().remove("remaining_fraction");
+        buckets[1]["remaining_fraction"] = json!(0);
+        let obs = read(&reply.to_string());
+        let rs = resources(&obs);
+        assert_eq!(rs.len(), 4);
+        assert!(rs[0].vendor_representative);
+        assert_eq!(rs[0].facets.utilization, None);
+        assert_eq!(rs[0].vendor_status.as_deref(), Some("agy gave no remaining figure"));
+        assert_eq!(rs[1].facets.utilization, Some(1.0));
+    }
+
+    #[test]
+    fn missing_both_fields_keeps_the_bucket_but_a_used_window_needs_a_reset() {
+        let mut reply: Value = serde_json::from_str(NEW).unwrap();
+        reply["command"]["data"]["groups"][1]["buckets"][0].as_object_mut().unwrap().remove("remaining_fraction");
+        let obs = read(&reply.to_string());
+        let r = &resources(&obs)[2];
+        assert_eq!(r.facets.utilization, None);
+        assert_eq!(r.facets.resets_at, None);
+        assert_eq!(r.facets.expires_unused, None);
+        assert_eq!(r.vendor_status.as_deref(), Some("agy gave no remaining figure"));
+        reply["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = json!(0.5);
+        assert!(failure(&read(&reply.to_string())).1.contains("3p-weekly (no reset_time)"));
+    }
+
+    #[test]
+    fn no_figures_is_a_failed_reading() {
+        let mut reply: Value = serde_json::from_str(NEW).unwrap();
+        for group in reply["command"]["data"]["groups"].as_array_mut().unwrap() {
+            for bucket in group["buckets"].as_array_mut().unwrap() {
+                bucket.as_object_mut().unwrap().remove("remaining_fraction");
+            }
+        }
+        let (kind, why) = failure(&read(&reply.to_string()));
+        assert_eq!(kind, FailureKind::MalformedResponse);
+        assert!(why.contains("no remaining figures"), "{why}");
+    }
+
+    #[test]
+    fn optional_fields_still_reject_bad_values() {
+        for (key, bad) in [
+            ("remaining_fraction", Value::Null),
+            ("remaining_fraction", json!("1")),
+            ("remaining_fraction", json!(-0.1)),
+            ("reset_time", Value::Null),
+            ("reset_time", json!(123)),
+            ("reset_time", json!("soon")),
+        ] {
+            let mut reply: Value = serde_json::from_str(NEW).unwrap();
+            reply["command"]["data"]["groups"][1]["buckets"][0][key] = bad;
+            let (kind, why) = failure(&read(&reply.to_string()));
+            assert_eq!(kind, FailureKind::MalformedResponse);
+            assert!(why.contains("3p-weekly") && why.contains(key), "{why}");
+        }
+        for key in ["id", "reset_time"] {
+            let mut reply: Value = serde_json::from_str(NEW).unwrap();
+            let bucket = &mut reply["command"]["data"]["groups"][0]["buckets"][0];
+            bucket.as_object_mut().unwrap().remove("remaining_fraction");
+            if key == "id" {
+                bucket.as_object_mut().unwrap().remove(key);
+            } else {
+                bucket[key] = json!("soon");
+            }
+            assert!(failure(&read(&reply.to_string())).1.contains(key));
         }
     }
 
