@@ -389,6 +389,8 @@ mod tests {
     /// A real reply, captured 23 Nov 2026 12:15:36 UTC from agy 1.5.15. The
     /// Claude/GPT buckets were unused: their reset is that moment + window.
     const REAL: &str = include_str!("../tests/fixtures/usage-2026-11-23.json");
+    // 1.5.30 shape, invented timestamps and no account or conversation data.
+    const NEW: &str = include_str!("../tests/fixtures/usage-1.5.30.json");
     fn captured_at() -> i64 {
         chrono::DateTime::parse_from_rfc3339("2026-11-23T12:15:36Z").unwrap().timestamp()
     }
@@ -412,6 +414,78 @@ mod tests {
         match &obs.outcome {
             Outcome::Failure { kind, message, .. } => (kind.clone(), message.clone()),
             Outcome::Ok { .. } => panic!("expected a failure"),
+        }
+    }
+
+    #[test]
+    fn agy_1530_omits_resets_on_full_buckets() {
+        let obs = read(NEW);
+        let rs = resources(&obs);
+        assert_eq!(rs.len(), 4);
+        assert!(rs[0].facets.resets_at.is_some());
+        for r in &rs[2..] {
+            assert_eq!(r.facets.utilization, Some(0.0));
+            assert_eq!(r.facets.resets_at, None);
+            assert_eq!(r.facets.expires_unused, None);
+            assert_eq!(r.vendor_status.as_deref(), Some("reset uncertain"));
+        }
+    }
+
+    #[test]
+    fn agy_1528_omitted_fraction_is_unavailable() {
+        // The release note describes this omission. The captured reply had all four.
+        let mut reply: Value = serde_json::from_str(NEW).unwrap();
+        let buckets = &mut reply["command"]["data"]["groups"][0]["buckets"];
+        buckets[0].as_object_mut().unwrap().remove("remaining_fraction");
+        buckets[1]["remaining_fraction"] = json!(0);
+        let obs = read(&reply.to_string());
+        let rs = resources(&obs);
+        assert_eq!(rs.len(), 4);
+        assert!(rs[0].vendor_representative);
+        assert_eq!(rs[0].facets.utilization, None);
+        assert_eq!(rs[0].vendor_status.as_deref(), Some("agy gave no remaining figure"));
+        assert_eq!(rs[1].facets.utilization, Some(1.0));
+    }
+
+    #[test]
+    fn no_figures_is_a_failed_reading() {
+        let mut reply: Value = serde_json::from_str(NEW).unwrap();
+        for group in reply["command"]["data"]["groups"].as_array_mut().unwrap() {
+            for bucket in group["buckets"].as_array_mut().unwrap() {
+                bucket.as_object_mut().unwrap().remove("remaining_fraction");
+            }
+        }
+        let (kind, why) = failure(&read(&reply.to_string()));
+        assert_eq!(kind, FailureKind::MalformedResponse);
+        assert!(why.contains("no remaining figures"), "{why}");
+    }
+
+    #[test]
+    fn optional_fields_still_reject_bad_values() {
+        for (key, bad) in [
+            ("remaining_fraction", Value::Null),
+            ("remaining_fraction", json!("1")),
+            ("remaining_fraction", json!(-0.1)),
+            ("reset_time", Value::Null),
+            ("reset_time", json!(123)),
+            ("reset_time", json!("soon")),
+        ] {
+            let mut reply: Value = serde_json::from_str(NEW).unwrap();
+            reply["command"]["data"]["groups"][1]["buckets"][0][key] = bad;
+            let (kind, why) = failure(&read(&reply.to_string()));
+            assert_eq!(kind, FailureKind::MalformedResponse);
+            assert!(why.contains("3p-weekly") && why.contains(key), "{why}");
+        }
+        for key in ["id", "reset_time"] {
+            let mut reply: Value = serde_json::from_str(NEW).unwrap();
+            let bucket = &mut reply["command"]["data"]["groups"][0]["buckets"][0];
+            bucket.as_object_mut().unwrap().remove("remaining_fraction");
+            if key == "id" {
+                bucket.as_object_mut().unwrap().remove(key);
+            } else {
+                bucket[key] = json!("soon");
+            }
+            assert!(failure(&read(&reply.to_string())).1.contains(key));
         }
     }
 
