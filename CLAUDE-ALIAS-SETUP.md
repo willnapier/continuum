@@ -26,10 +26,9 @@ On Linux, in both modes, it starts Claude Code through the mask launcher:
 `ai-masked <real claude> <arguments>`. The launcher hides the protected folders
 from Claude Code and then becomes it in the same process. The wrapper does this
 itself for the same reason as the key removal: Zellij's session resurrection
-runs `continuum-claude` without the Nushell function. If `ai-masked` is not on
-`PATH` or in `~/.local/bin`, the wrapper says so and exits without starting
-Claude Code; it never starts it directly instead. Install the launcher with
-`rust-redeploy --only ai-masked`. On macOS Claude Code is still started
+runs `continuum-claude` without the Nushell function. The wrapper checks
+`/usr/local/lib/ai-footing/ai-masked` and its parents before starting.
+A missing or unsafe installation stops the launch. On macOS Claude Code is still started
 directly for now. `cc-clinical` is never started through the launcher. See
 `~/Assistants/shared/AI-FOOTING-MASK.md` and "Wrap" in `ARCHITECTURE.md`.
 

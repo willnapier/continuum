@@ -471,8 +471,8 @@ mod tests {
 
         let refused = explain_launcher_refusal(dead(), Some(113), codex, true).unwrap_err();
         let text = refused.to_string();
-        assert!(text.contains("`ai-masked` refused to start"), "{text}");
-        assert!(text.contains("ai-masked /opt/real/codex --version"), "{text}");
+        assert!(text.contains("`/usr/local/lib/ai-footing/ai-masked` refused to start"), "{text}");
+        assert!(text.contains("/usr/local/lib/ai-footing/ai-masked /opt/real/codex --version"), "{text}");
         // Not one of the words `probe()` reads as an outage or a login fault.
         assert!(!text.contains("timed out") && !text.to_lowercase().contains("auth"), "{text}");
 
@@ -481,7 +481,7 @@ mod tests {
             let text = explain_launcher_refusal(dead(), Some(code), codex, true)
                 .unwrap_err()
                 .to_string();
-            assert!(text.contains("`ai-masked` could not run the Codex app-server"), "{text}");
+            assert!(text.contains("`/usr/local/lib/ai-footing/ai-masked` could not run the Codex app-server"), "{text}");
             assert!(text.contains(&format!("(exit {code})")), "{text}");
         }
 

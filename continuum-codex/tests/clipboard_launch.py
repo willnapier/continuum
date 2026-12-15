@@ -33,16 +33,25 @@ class ClipboardLaunch(unittest.TestCase):
             env.update(HOME=directory, CONTINUUM_CODEX_BIN=str(child),
                        DISPLAY=":clipboard-fixture", WAYLAND_DISPLAY="wayland-fixture",
                        WAYLAND_SOCKET="12345")
+            command = [BINARY]
             if sys.platform == "linux":
-                # On Linux the wrapper starts Codex through `ai-masked`
-                # (~/Assistants/shared/AI-FOOTING-MASK.md). A stand-in first on
-                # PATH becomes its arguments, as the real launcher does, so
-                # these controls never run the real one against a scratch HOME.
-                launcher = root / "bin" / "ai-masked"
-                launcher.parent.mkdir()
+                launcher = root / "stub"
                 launcher.write_text('#!/bin/sh\nexec "$@"\n')
-                launcher.chmod(0o700)
-                env["PATH"] = f"{launcher.parent}{os.pathsep}{env.get('PATH', '')}"
+                launcher.chmod(0o755)
+                mapping = root / "initial-map"
+                mapping.write_text("         0          0 4294967295\n")
+                env["PATH"] = "/usr/bin"
+                command = ["/usr/bin/bwrap", "--unshare-user", "--uid", "0", "--gid", "0",
+                           "--unshare-net", "--die-with-parent", "--dev", "/dev",
+                           "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
+                           "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                           "--symlink", "usr/lib", "/lib64", "--bind", directory, directory,
+                           "--ro-bind", BINARY, BINARY, "--ro-bind", "/proc", "/proc",
+                           "--ro-bind", mapping, "/proc/self/uid_map", "--ro-bind", mapping, "/proc/self/gid_map",
+                           "--ro-bind", launcher, "/usr/local/lib/ai-footing/ai-masked"]
+                for folder in ("/usr", "/usr/local", "/usr/local/lib", "/usr/local/lib/ai-footing"):
+                    command += ["--chmod", "0755", folder]
+                command += ["--chdir", directory, "--", BINARY]
             if zellij is not None:
                 env["ZELLIJ"] = zellij
             if native is not None:
@@ -51,7 +60,7 @@ class ClipboardLaunch(unittest.TestCase):
             master, slave = pty.openpty()
             try:
                 args = ["resume", "synthetic-session", "--no-alt-screen"]
-                proc = subprocess.run([BINARY, *args], env=env,
+                proc = subprocess.run([*command, *args], env=env,
                                       stdin=slave if terminal_in else subprocess.DEVNULL,
                                       stdout=slave if terminal_out else subprocess.DEVNULL,
                                       stderr=subprocess.PIPE, timeout=10)
