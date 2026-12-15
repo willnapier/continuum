@@ -1,0 +1,13 @@
+# case	verdict
+host	start
+masked	start
+readonly-parent	start
+missing	refuse
+wrong-owner	refuse
+wrong-mode	refuse
+special-mode	refuse
+link	refuse
+unsafe-parent	refuse
+parent-link	refuse
+mixed-maps	refuse
+unknown-map	refuse
