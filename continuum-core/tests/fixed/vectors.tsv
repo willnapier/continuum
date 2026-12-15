@@ -1,13 +1,38 @@
-# case	verdict
-host	start
-masked	start
-readonly-parent	start
-missing	refuse
-wrong-owner	refuse
-wrong-mode	refuse
-special-mode	refuse
-link	refuse
-unsafe-parent	refuse
-parent-link	refuse
-mixed-maps	refuse
-unknown-map	refuse
+# case	verdict	reason
+host	start	fixed
+masked	start	fixed
+readonly-parent	start	fixed
+missing	refuse	missing
+wrong-owner	refuse	file
+wrong-mode	refuse	file
+special-mode	refuse	file
+link	refuse	file
+unsafe-parent	refuse	parent
+parent-link	refuse	parent
+mixed-maps	refuse	namespace
+unknown-map	refuse	namespace
+single-gid	refuse	namespace
+rootless-root	refuse	namespace
+overflow-identity	refuse	namespace
+masked-own-account	refuse	parent
+initial-own-account	refuse	parent
+bad-group	refuse	parent
+mismatched-id	refuse	namespace
+empty-map	refuse	namespace
+extra-map	refuse	namespace
+parent-owner	refuse	parent
+special-parent	refuse	parent
+effective-ids	start	fixed
+masked-readonly-parent	start	fixed
+nonidentity	refuse	namespace
+absent-uid	refuse	namespace
+absent-gid	refuse	namespace
+unsafe-usr	refuse	parent
+unsafe-local	refuse	parent
+unsafe-immediate	refuse	parent
+masked-special-mode	refuse	file
+masked-wrong-mode	refuse	file
+masked-link	refuse	file
+masked-parent-link	refuse	parent
+masked-unsafe-immediate	refuse	parent
+masked-missing	refuse	missing

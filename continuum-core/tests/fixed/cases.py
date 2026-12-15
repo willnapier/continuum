@@ -22,6 +22,9 @@ def script(path, body, mode=0o755):
 def run(case, exe, args, home_only=False, setup=None):
     with tempfile.TemporaryDirectory(prefix="mask-route-") as temp:
         root = Path(temp)
+        nested = case.startswith("masked-") and case != "masked-own-account"
+        if nested:
+            case = case.removeprefix("masked-")
         for name in ("bin", "home/.local/bin", "home/Books-text", "home/Papers-text"):
             (root / name).mkdir(parents=True)
         log = root / "log"
@@ -31,6 +34,8 @@ def run(case, exe, args, home_only=False, setup=None):
             script(root / "bin" / harness, "echo direct >> /work/log; exit 98")
         for tool in ("sox", "curl", "ffmpeg", "jq"):
             script(root / "bin" / tool, "exit 99")
+        for tool in ("uname", "id", "stat", "cat", "env"):
+            script(root / "bin" / tool, f"echo shadow-{tool} >> /work/log; echo Darwin")
         if not home_only:
             script(root / "bin/ai-masked", "echo shadow >> /work/log; exit 113")
         script(root / "home/.local/bin/ai-masked", "echo home >> /work/log; exit 113")
@@ -43,28 +48,50 @@ echo "$source ${1##*/}" >> /work/log
 if [ "$1" = --check ]; then echo 'ai-masked check: fixture'; exit 0; fi
 echo '**Claim:** fixture'
 exit 0""", {"wrong-mode": 0o775, "special-mode": 0o4755}.get(case, 0o755))
-        masked = case == "masked"
-        owner = "65534" if masked else "0"
-        initial = "0 0 4294967295\n"
-        single = "1000 1000 1\n"
-        users = single if masked or case == "mixed-maps" else initial
-        (root / "uid").write_text("0 0 2\n" if case == "unknown-map" else users)
-        (root / "gid").write_text(single if masked else initial)
-        (root / "status").write_text("Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n")
-        script(root / "id", "echo 1000")
-        cmd = ["/usr/bin/bwrap", "--unshare-user", "--uid", owner, "--gid", owner,
+        initial = "         0          0 4294967295\n"
+        single = "      1000       1000          1\n"
+        users, groups, identity, owner = {
+            "masked": (single, single, "1000", "65534"),
+            "effective-ids": (single, single, "1000", "65534"),
+            "nonidentity": ("1000 2000 1", single, "1000", "65534"),
+            "absent-uid": (single, single, "1000", "65534"),
+            "absent-gid": (single, single, "1000", "65534"),
+            "mixed-maps": (single, initial, "1000", "0"),
+            "single-gid": (initial, single, "1000", "0"),
+            "rootless-root": ("0 1000 1", "0 1000 1", "0", "0"),
+            "overflow-identity": ("65534 65534 1", "65534 65534 1", "65534", "65534"),
+            "masked-own-account": (single, single, "1000", "1000"),
+            "initial-own-account": (initial, initial, "1000", "1000"),
+            "mismatched-id": (single, single, "1001", "65534"),
+            "empty-map": ("", initial, "1000", "0"),
+            "extra-map": (single + "2000 2000 1", single, "1000", "65534"),
+            "unknown-map": ("0 0 2", initial, "1000", "0"),
+        }.get("masked" if nested else case, (initial, initial, "1000", "0"))
+        (root / "uid").write_text(users)
+        (root / "gid").write_text(groups)
+        ids = ("\t" + identity) * 4
+        if case == "effective-ids":
+            ids = "\t1001\t1000\t1002\t1003"
+        (root / "status").write_text(f"Uid:{ids}\nGid:{ids}\n")
+        script(root / "id", "echo " + identity)
+        group = "1000" if case == "bad-group" else owner
+        cmd = ["/usr/bin/bwrap", "--unshare-user", "--uid", owner, "--gid", group,
                "--unshare-net", "--die-with-parent", "--clearenv",
                "--setenv", "HOME", "/work/home", "--setenv", "PATH", "/work/bin:/usr/bin",
+               "--setenv", "AI_FOOTING", "masked", "--setenv", "AI_MASKED", "/work/bin/ai-masked",
+               "--setenv", "AI_MASK_LAUNCHER", "/work/bin/ai-masked",
+               "--setenv", "CONTINUUM_MASK_LAUNCHER", "/work/bin/ai-masked",
                "--setenv", "TMPDIR", "/tmp", "--setenv", "OPENAI_API_KEY", "fixture",
                "--dev", "/dev", "--dir", "/tmp", "--bind", str(root), "/work",
                "--chdir", "/work", "--ro-bind", "/usr/lib", "/usr/lib",
                "--symlink", "usr/lib", "/lib64", "--symlink", "usr/lib", "/lib",
                "--symlink", "usr/bin", "/bin", "--ro-bind", str(exe), "/probe",
                "--symlink", "/probe", "/proc/self/exe",
-               "--ro-bind", str(root / "uid"), "/proc/self/uid_map",
-               "--ro-bind", str(root / "gid"), "/proc/self/gid_map",
                "--ro-bind", str(root / "status"), "/proc/self/status",
                "--ro-bind", str(root / "id"), "/usr/bin/id"]
+        for key in ("uid", "gid"):
+            if case != "absent-" + key:
+                cmd += ["--ro-bind", str(root / key), "/proc/self/" + key + "_map"]
         for name in ("bash", "sh", "uname", "stat", "mkdir", "env", "cat"):
             cmd += ["--ro-bind", str(Path("/usr/bin", name).resolve()), "/usr/bin/" + name]
         parent = str(Path(FIXED).parent)
@@ -72,32 +99,57 @@ exit 0""", {"wrong-mode": 0o775, "special-mode": 0o4755}.get(case, 0o755))
         cmd += ["--dir", target]
         if case == "parent-link":
             cmd += ["--dir", "/usr/local/lib", "--symlink", target, parent]
-        if case == "link":
+        if case == "parent-owner":
+            cmd += ["--ro-bind", "/usr/share", parent]
+        elif case == "link":
             cmd += ["--symlink", "/work/stub", FIXED]
         elif case != "missing":
             # An unmapped owner. env would run the direct harness if trusted.
             stub = "/usr/bin/env" if case == "wrong-owner" else str(root / "stub")
             cmd += ["--ro-bind", stub, target + "/ai-masked"]
         for path in ("/usr", "/usr/local", "/usr/local/lib", target):
-            mode = "0755"
+            if case == "parent-owner" and path == target:
+                continue
+            unsafe = {"unsafe-usr": "/usr", "unsafe-local": "/usr/local", "unsafe-immediate": target}
+            mode = "0775" if path == unsafe.get(case) else "0755"
             if path == "/usr/local/lib":
-                mode = {"unsafe-parent": "0775", "readonly-parent": "0555"}.get(case, mode)
+                mode = {"unsafe-parent": "0775", "readonly-parent": "0555", "special-parent": "1755"}.get(case, mode)
             cmd += ["--chmod", mode, path]
         if setup:
             cmd.extend(setup(root, case))
-        result = subprocess.run([*cmd, "--", "/probe", *args], capture_output=True,
+        result = subprocess.run([*cmd, "--", "/usr/bin/sh", "-c",
+                                 ': > /work/ready && exec /probe "$@"', "fixture", *args], capture_output=True,
                                 stdin=subprocess.DEVNULL, text=True, timeout=12)
+        if not (root / "ready").exists():
+            raise RuntimeError(f"fixture did not start: {result.stderr}")
         return log.read_text().splitlines(), result
 
 
 def check(route, exe, args, expected, home_only=False):
     failures = 0
-    for case, verdict in VECTORS:
+    for case, verdict, reason in VECTORS:
         log, result = run(case, exe, args, home_only)
         output = result.stdout + result.stderr
-        ok = (log == ["fixed " + expected] and
-              (route.startswith("usage-probe-") or result.returncode == 0) if verdict == "start"
-              else not log and result.returncode != 0 and FIXED in output)
+        if verdict == "start":
+            ok = log == ["fixed " + expected] and (route.startswith("usage-probe-") or result.returncode == 0)
+        else:
+            # Rust test binaries report a rejected inner test as 101. The
+            # other Rust builders use 113 in the test driver, except ask.
+            code = 1
+            if route in ("forum", "forum-doctor", "bridge", "native"):
+                code = 101
+            elif route == "mailcurator-claude":
+                code = 42
+            elif route not in ("prior-art", "nushell-reference") and not route.startswith(("continuum-", "usage-probe-")):
+                code = 113
+            elif route.startswith("continuum-dream-"):
+                code = 113
+            words = {"missing": ("missing", "cannot inspect"), "parent": ("parent",),
+                     "file": ("regular file", "unsafe owner"), "namespace": ("namespace",)}
+            ok = (not log and result.returncode == code and FIXED in output and
+                  any(word in output for word in words[reason]))
+            if route == "mailcurator-claude":
+                ok &= "propagated:" in result.stderr
         if not ok:
             failures += 1
         detail = "" if ok or log else " " + " ".join(output.split())[:350]
