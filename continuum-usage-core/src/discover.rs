@@ -1,6 +1,7 @@
 //! Probe discovery and invocation.
 //!
-//! A probe is any executable named `usage-probe-<name>` on `PATH`. It takes no
+//! A probe is an executable named `usage-probe-<name>` on `PATH`, where the
+//! name contains only ASCII letters, digits, hyphens and underscores. It takes no
 //! arguments, writes exactly one JSON object to stdout, and exits. That is the
 //! entire contract — which is what makes a twenty-line shell script a
 //! first-class adapter and keeps vendor code out of core entirely.
@@ -56,7 +57,10 @@ pub fn discover() -> Vec<Probe> {
             let Some(name) = file_name.strip_prefix(PROBE_PREFIX) else {
                 continue;
             };
-            if name.is_empty() || !is_executable(&entry.path()) {
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || !is_executable(&entry.path())
+            {
                 continue;
             }
             if seen.insert(name.to_string()) {
