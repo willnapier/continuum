@@ -177,6 +177,10 @@ def check(route, exe, args, expected, home_only=False):
                   any(word in output for word in words[reason]))
             if route == "mailcurator-claude":
                 ok &= "propagated:" in result.stderr
+            shell = route.startswith("bash-") or route in ("nushell-reference", "prior-art", "claude-voice", "lask")
+            if not shell and reason in ("file", "parent"):
+                owner = "65534:65534" if case.startswith("masked-") else "0:0"
+                ok &= f"need {owner} " in output
         if not ok:
             failures += 1
         detail = "" if ok or log else " " + " ".join(output.split())[:350]
