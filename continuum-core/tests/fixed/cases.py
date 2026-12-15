@@ -4,6 +4,7 @@ Each execution gets a fresh filesystem. Files owned by the invoking user
 appear as 0 (host case) or 65534 (masked case). ID maps, status and id are
 fixtures. stat, the component walk, modes and symlink handling are real.
 """
+import hashlib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,33 @@ HERE = Path(__file__).resolve().parent
 FIXED = "/usr/local/lib/ai-footing/ai-masked"
 VECTORS = [line.split() for line in (HERE / "vectors.tsv").read_text().splitlines()
            if line and not line.startswith("#")]
+
+
+# Pin the same contract independently in both trees. A change needs a
+# comparison against the sister repository before updating these hashes.
+for path, digest in (
+    (HERE / "vectors.tsv", "ca6bfa01505b3d561dd410fec566d8301d5dd4cbc86792ac30af4d82b3771cba"),
+    (HERE.parents[1] / "src/fixed_path.rs", "0f5781efcecdfbe4c6887e0ac95eab7060b53b9dea222db150b6dd985b975cdc"),
+):
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f"compare both copies of {path.name} before revising the pinned digest")
+
+
+def probe_reply(name):
+    # Invented successful replies. Exercise the entire probe, including
+    # its exit status, without handing control to any real harness.
+    return {
+        "usage-probe-grok-smoke": """echo '{"text":"OK","stopReason":"end_turn"}'""",
+        "usage-probe-claude-smoke": """echo '{"type":"result","is_error":false,"result":"OK"}'""",
+        "usage-probe-codex-smoke": "echo OK",
+        "usage-probe-codex": """read -r line
+echo '{"id":0,"result":{}}'
+read -r line
+read -r line
+echo '{"id":1,"result":{"rateLimits":{"planType":"fixture","primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1}}}}'
+read -r line""",
+        "usage-probe-antigravity": """echo '{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Fixture","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":1}]}]}}}'""",
+    }.get(name, "echo '**Claim:** fixture'")
 
 
 def script(path, body, mode=0o755):
@@ -46,8 +74,7 @@ def run(case, exe, args, home_only=False, setup=None):
 esac
 echo "$source ${1##*/}" >> /work/log
 if [ "$1" = --check ]; then echo 'ai-masked check: fixture'; exit 0; fi
-echo '**Claim:** fixture'
-exit 0""", {"wrong-mode": 0o775, "special-mode": 0o4755}.get(case, 0o755))
+""" + probe_reply(Path(exe).name) + "\nexit 0", {"wrong-mode": 0o775, "special-mode": 0o4755}.get(case, 0o755))
         initial = "         0          0 4294967295\n"
         single = "      1000       1000          1\n"
         users, groups, identity, owner = {
@@ -100,7 +127,7 @@ exit 0""", {"wrong-mode": 0o775, "special-mode": 0o4755}.get(case, 0o755))
         if case == "parent-link":
             cmd += ["--dir", "/usr/local/lib", "--symlink", target, parent]
         if case == "parent-owner":
-            cmd += ["--ro-bind", "/usr/share", parent]
+            cmd += ["--ro-bind", "/usr/share/zoneinfo", parent]
         elif case == "link":
             cmd += ["--symlink", "/work/stub", FIXED]
         elif case != "missing":
@@ -131,12 +158,12 @@ def check(route, exe, args, expected, home_only=False):
         log, result = run(case, exe, args, home_only)
         output = result.stdout + result.stderr
         if verdict == "start":
-            ok = log == ["fixed " + expected] and (route.startswith("usage-probe-") or result.returncode == 0)
+            ok = log == ["fixed " + expected] and result.returncode == 0
         else:
             # Rust test binaries report a rejected inner test as 101. The
             # other Rust builders use 113 in the test driver, except ask.
             code = 1
-            if route in ("forum", "forum-doctor", "bridge", "native"):
+            if route in ("bridge", "native-sender", "core"):
                 code = 101
             elif route == "mailcurator-claude":
                 code = 42
@@ -146,7 +173,7 @@ def check(route, exe, args, expected, home_only=False):
                 code = 113
             words = {"missing": ("missing", "cannot inspect"), "parent": ("parent",),
                      "file": ("regular file", "unsafe owner"), "namespace": ("namespace",)}
-            ok = (not log and result.returncode == code and FIXED in output and
+            ok = (not log and result.returncode == code and FIXED in output and "panicked at" not in output and
                   any(word in output for word in words[reason]))
             if route == "mailcurator-claude":
                 ok &= "propagated:" in result.stderr

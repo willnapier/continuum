@@ -2,10 +2,9 @@
 //! a probe as a real process and check what it starts
 //! (`continuum_core::masked_launch`, `~/Assistants/shared/AI-FOOTING-MASK.md`).
 //!
-//! The real `ai-masked` is never used: the program under test gets a `PATH`
-//! of one scratch folder, a scratch `HOME`, and nothing else from the
-//! environment. The stand-in launcher and the stand-in harnesses are small
-//! `sh` scripts that write what they were given to one log, in order. The
+//! Linux starts the wrapper in a fresh bubblewrap filesystem with a
+//! synthetic host map. Only the scratch launcher can occupy the fixed
+//! path. The scripts log their arguments in the scratch folder. The
 //! stand-in launcher then becomes its arguments by `exec`, as the real one
 //! does.
 //!
@@ -52,7 +51,7 @@ impl Scratch {
     }
 
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        let path = self.bin.join(name);
+        let path = if name == LAUNCHER { self.root.join(name) } else { self.bin.join(name) };
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
@@ -66,7 +65,7 @@ impl Scratch {
         )
     }
 
-    /// A launcher on the scratch `PATH` that records its arguments and then
+    /// A launcher at the isolated fixed path that records its arguments and then
     /// becomes them.
     pub fn stand_in_launcher(&self) -> PathBuf {
         let body = format!("{}\nexec \"$@\"", self.record("launcher", ""));
@@ -103,7 +102,7 @@ impl Scratch {
     }
 
     /// A file with the launcher's name that cannot be run (no execute bit):
-    /// it is found, and the start then fails.
+    /// the metadata check must refuse it.
     pub fn unrunnable_launcher(&self) -> PathBuf {
         let path = self.stand_in_launcher();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -168,7 +167,11 @@ impl Scratch {
     /// `exe` with nothing inherited: the scratch `PATH` and `HOME` only, and
     /// no terminal.
     pub fn command(&self, exe: &str) -> Command {
-        let mut command = Command::new(exe);
+        let mut command = if cfg!(target_os = "linux") {
+            self.isolated_command(exe)
+        } else {
+            Command::new(exe)
+        };
         command
             .env_clear()
             .env("PATH", &self.bin)
@@ -179,6 +182,42 @@ impl Scratch {
             .current_dir(&self.root)
             .stdin(Stdio::null());
         command
+    }
+
+    // Retain proc for the wrapper's child tracking and no-save tests.
+    // Bind just the wrapper's two map files. Its children are stand-ins.
+    fn isolated_command(&self, exe: &str) -> Command {
+        let map = self.root.join("initial-map");
+        std::fs::write(&map, "         0          0 4294967295\n").unwrap();
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.args(["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net", "--die-with-parent",
+                  "--dev", "/dev", "--dir", "/tmp", "--ro-bind", "/usr/bin", "/usr/bin",
+                  "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/bin", "/bin",
+                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+                  "--ro-bind", "/proc", "/proc"]);
+        for file in ["/proc/self/uid_map", "/proc/self/gid_map"] {
+            cmd.arg("--ro-bind").arg(&map).arg(file);
+        }
+        cmd.arg("--bind").arg(&self.root).arg(&self.root);
+        cmd.args(["--ro-bind", exe, exe]);
+        let sibling = Path::new(exe).with_file_name("continuum");
+        if sibling.is_file() && sibling != Path::new(exe) {
+            cmd.arg("--ro-bind").arg(&sibling).arg(&sibling);
+        }
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        if fixtures.is_dir() {
+            cmd.arg("--ro-bind").arg(&fixtures).arg(&fixtures);
+        }
+        cmd.args(["--dir", "/usr/local/lib/ai-footing"]);
+        let launcher = self.root.join(LAUNCHER);
+        if launcher.exists() {
+            cmd.arg("--ro-bind").arg(launcher).arg("/usr/local/lib/ai-footing/ai-masked");
+        }
+        for dir in ["/usr", "/usr/local", "/usr/local/lib", "/usr/local/lib/ai-footing"] {
+            cmd.args(["--chmod", "0755", dir]);
+        }
+        cmd.arg("--chdir").arg(&self.root).args(["--", exe]);
+        cmd
     }
 
     /// What was started, in order. Empty when nothing was.

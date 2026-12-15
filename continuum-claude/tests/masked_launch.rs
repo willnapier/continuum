@@ -483,7 +483,7 @@ fn without_the_launcher_nothing_starts_in_either_mode() {
         assert_eq!(scratch.log(), Vec::<String>::new(), "{name}: claude must not be started directly");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("only through `ai-masked`"), "{name}: {stderr}");
-        assert!(stderr.contains("rust-redeploy --only ai-masked"), "{name}: {stderr}");
+        assert!(stderr.contains("/usr/local/lib/ai-footing/ai-masked"), "{name}: {stderr}");
         assert!(marker.exists(), "{name}: a refused start must not use up the no-save marker");
     }
 }

@@ -107,6 +107,6 @@ fn without_the_launcher_codex_is_not_started() {
     assert_eq!(scratch.log(), Vec::<String>::new(), "codex must not be started directly");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("only through `ai-masked`"), "{stderr}");
-    assert!(stderr.contains("rust-redeploy --only ai-masked"), "{stderr}");
+    assert!(stderr.contains("/usr/local/lib/ai-footing/ai-masked"), "{stderr}");
     assert!(marker.exists(), "a refused start must not use up the no-save marker");
 }

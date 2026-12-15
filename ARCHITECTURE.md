@@ -113,13 +113,18 @@ clinical trees) from the harness, sets `AI_FOOTING=masked`, drops
 wrapper waits for it and reads its exit code as before. The Nushell functions
 start the wrappers through the launcher too, but Zellij's session resurrection
 and other callers run `continuum-claude …` directly, so the wrappers do it
-themselves. If `ai-masked` is not on `PATH` or in `~/.local/bin`, the wrapper
-reports that and exits without starting the harness: it never starts it
-directly instead (install the launcher with `rust-redeploy --only ai-masked`).
+themselves. Linux looks only at `/usr/local/lib/ai-footing/ai-masked`.
+Before each launch, require root ownership and group from the root down,
+directories 0755 or 0555 and a regular file 0755, without following links.
+Both ID maps must be the full initial range, or each a single identity
+mapping of the caller's effective ID (neither 0 nor 65534). In the latter
+view all unmapped owners appear as 65534. Require 65534 for both owner and
+group there. Only host verification proves actual root ownership.
+A missing or unsafe installation stops the launch and names the path.
 When the launcher itself refuses, it prints its reason and the wrapper exits
 with the launcher's code, 113. The usage probes that start a harness follow the
-same rule (section 3). The rule is one file, `continuum-core/src/masked_launch.rs`,
-which `continuum-usage-core` also compiles. On macOS the harness is still
+same rule (section 3). Both core libraries compile `continuum-core/src/masked_launch.rs`
+and its std-only companion `fixed_path.rs`. On macOS the harness is still
 started directly, until the mask reaches the Mac. What is hidden, and how to
 tell that a session is masked: `~/Assistants/shared/AI-FOOTING-MASK.md`.
 
@@ -302,7 +307,7 @@ Offline process controls: build `cargo build --locked -p continuum-codex`, then
 run `python3 continuum-codex/tests/clipboard_launch.py target/debug/continuum-codex`.
 These use a fake child in a private home and pseudo-terminals, with no provider
 calls or access to a real clipboard. On Linux they put a stand-in `ai-masked`
-first on `PATH`, so the real launcher is not run. Physical Mac/Ghostty/mosh delivery still
+at the fixed path in an isolated bubblewrap filesystem. Physical Mac/Ghostty/mosh delivery still
 needs a selection and paste check after reopening a client.
 
 Since the per-turn hooks arrived (October 2026), capture no longer depends on the

@@ -51,7 +51,7 @@ fn without_the_launcher_goose_is_not_started() {
     assert_eq!(scratch.log(), Vec::<String>::new(), "goose must not be started directly");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("only through `ai-masked`"), "{stderr}");
-    assert!(stderr.contains("rust-redeploy --only ai-masked"), "{stderr}");
+    assert!(stderr.contains("/usr/local/lib/ai-footing/ai-masked"), "{stderr}");
     assert_eq!(scratch.nosave_state(), masked_fixture::REQUEST_KEPT);
 }
 

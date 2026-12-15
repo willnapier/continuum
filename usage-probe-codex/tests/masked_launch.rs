@@ -59,5 +59,5 @@ fn a_launcher_refusal_is_reported_as_one() {
     assert_eq!(log.first().map(String::as_str), Some("launcher-refused"), "{log:?}");
     assert!(!log.iter().any(|line| line.starts_with("harness:")), "codex never ran: {log:?}");
     let envelope = String::from_utf8_lossy(&output.stdout);
-    assert!(envelope.contains("`ai-masked` refused to start the Codex app-server"), "{envelope}");
+    assert!(envelope.contains("`/usr/local/lib/ai-footing/ai-masked` refused to start the Codex app-server"), "{envelope}");
 }
