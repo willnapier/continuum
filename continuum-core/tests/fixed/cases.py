@@ -19,7 +19,7 @@ VECTORS = [line.split() for line in (HERE / "vectors.tsv").read_text().splitline
 # comparison against the sister repository before updating these hashes.
 for path, digest in (
     (HERE / "vectors.tsv", "ca6bfa01505b3d561dd410fec566d8301d5dd4cbc86792ac30af4d82b3771cba"),
-    (HERE.parents[1] / "src/fixed_path.rs", "0f5781efcecdfbe4c6887e0ac95eab7060b53b9dea222db150b6dd985b975cdc"),
+    (HERE.parents[1] / "src/fixed_path.rs", "5c0aff4f905693444898bbcd77a459ddc6b7fea3e79c9ea9325ac993ef1883e3"),
 ):
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise RuntimeError(f"compare both copies of {path.name} before revising the pinned digest")
@@ -177,6 +177,10 @@ def check(route, exe, args, expected, home_only=False):
                   any(word in output for word in words[reason]))
             if route == "mailcurator-claude":
                 ok &= "propagated:" in result.stderr
+            shell = route.startswith("bash-") or route in ("nushell-reference", "prior-art", "claude-voice", "lask")
+            if not shell and reason in ("file", "parent"):
+                owner = "65534:65534" if case.startswith("masked-") else "0:0"
+                ok &= f"need {owner} " in output
         if not ok:
             failures += 1
         detail = "" if ok or log else " " + " ".join(output.split())[:350]

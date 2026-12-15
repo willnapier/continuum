@@ -338,7 +338,9 @@ and limits across subscriptions and API accounts. It tracks two separate things:
 - **perishability**: is there unused allowance that will be lost at the next reset?
 
 Each provider is an executable named `usage-probe-<name>` on `PATH` that prints
-one JSON object. The core holds no vendor code and no credentials. Smoke probes
+one JSON object. The name must contain one or more ASCII letters, digits,
+hyphens or underscores, so discovery skips backups ending in `.prev` or `~`.
+The core holds no vendor code and no credentials. Smoke probes
 (`*-smoke`) send one small real request each hour, to prove a request actually
 goes through. A timer (`usagewatch-monitor`) refreshes on a cadence and sends
 desktop notifications.

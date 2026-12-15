@@ -40,6 +40,11 @@ pub fn checked() -> io::Result<&'static str> {
     let refused = |why: &str| io::Error::other(format!("{LAUNCHER}: {why}"));
     let owner =
         expected_owner().ok_or_else(|| refused("unexpected or unreadable user namespace"))?;
+    let verify = if owner == 65534 {
+        ". The installed file must be root-owned and verified from outside the mask"
+    } else {
+        ""
+    };
     let path = Path::new(LAUNCHER);
     let chain: Vec<_> = path.ancestors().collect();
     for component in chain.into_iter().rev() {
@@ -49,11 +54,13 @@ pub fn checked() -> io::Result<&'static str> {
         let trusted = meta.uid() == owner && meta.gid() == owner;
         if component == path {
             if !trusted || meta.mode() != 0o100755 {
-                return Err(refused("need root:root regular file 0755"));
+                return Err(refused(&format!(
+                    "need {owner}:{owner} regular file 0755{verify}"
+                )));
             }
         } else if !trusted || !matches!(meta.mode(), 0o40755 | 0o40555) {
             return Err(refused(&format!(
-                "unsafe parent {}, need root:root directory 0755 or 0555",
+                "unsafe parent {}, need {owner}:{owner} directory 0755 or 0555{verify}",
                 component.display()
             )));
         }

@@ -1,6 +1,7 @@
 //! Probe discovery and invocation.
 //!
-//! A probe is any executable named `usage-probe-<name>` on `PATH`. It takes no
+//! A probe is an executable named `usage-probe-<name>` on `PATH`, where the
+//! name contains only ASCII letters, digits, hyphens and underscores. It takes no
 //! arguments, writes exactly one JSON object to stdout, and exits. That is the
 //! entire contract — which is what makes a twenty-line shell script a
 //! first-class adapter and keeps vendor code out of core entirely.
@@ -56,7 +57,10 @@ pub fn discover() -> Vec<Probe> {
             let Some(name) = file_name.strip_prefix(PROBE_PREFIX) else {
                 continue;
             };
-            if name.is_empty() || !is_executable(&entry.path()) {
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || !is_executable(&entry.path())
+            {
                 continue;
             }
             if seen.insert(name.to_string()) {
@@ -265,6 +269,40 @@ mod tests {
     use crate::store::ProbeMeta;
 
     const NOW: i64 = 1_000_000;
+
+    #[test]
+    fn discovery_ignores_backups_earlier_on_path() {
+        use std::fs;
+        // Only the child gets the fixture PATH. Other tests may spawn programs.
+        if let Some(live) = std::env::var_os("USAGE_TEST_PROBE_DIR") {
+            assert_eq!(discover(), vec![Probe {
+                name: "zz99".into(),
+                path: PathBuf::from(live).join("usage-probe-zz99"),
+            }]);
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("probe-discovery-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let live = root.join("live");
+        fs::create_dir(&live).unwrap();
+        for suffix in [".prev", ".prev-20260903", ".prev-6c2eb84c", ".bak", "~", "+copy", ""] {
+            let dir = if suffix.is_empty() { &live } else { &root };
+            let file = dir.join(format!("usage-probe-zz99{suffix}"));
+            fs::write(&file, "#!/bin/sh\nexit 99\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("PATH", std::env::join_paths([&root, &live]).unwrap())
+            .env("USAGE_TEST_PROBE_DIR", &live)
+            .status();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.unwrap().success());
+    }
 
     fn meta(last: i64, se: SideEffect) -> ProbeMeta {
         ProbeMeta {
