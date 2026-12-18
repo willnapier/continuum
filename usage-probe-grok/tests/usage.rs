@@ -25,7 +25,7 @@ fn run(s: &Scratch, script: &str, ok: bool) -> Value {
     let output = s
         .command(PROBE)
         .env("CONTINUUM_GROK_BIN", &fake)
-        .env("TZ", "UTC")
+        .env("TZ", "Asia/Tokyo")
         .output()
         .unwrap();
     assert_eq!(
@@ -60,7 +60,7 @@ fn weekly_limit_is_used_and_the_sample_starts_seven_days_before_reset() {
     )
     .unwrap();
     let script = format!(
-        "echo 'Plan: Example\nWeekly limit: 37%\nNext reset: {}'",
+        "test \"$TZ\" = UTC || exit 2\necho 'Plan: Example\nWeekly limit: 37%\nNext reset: {}'",
         end.format("%B %-d, %H:%M")
     );
     let v = run(&s, &script, true);
@@ -99,6 +99,10 @@ fn the_probe_never_opens_the_sign_in_file() {
     let path = s.home.join(".grok/auth.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, r#"{"cursor::demo":{"oidc_issuer":"https://cursor.com","key":"invented"},"https://auth.x.ai::demo":{"oidc_issuer":"https://auth.x.ai","key":"unused"}}"#).unwrap();
+
+    let sessions = s.home.join(".grok/sessions");
+    fs::create_dir(&sessions).unwrap();
+    std::os::unix::fs::symlink(&path, sessions.join("updates.jsonl")).unwrap();
 
     // inotify-tools: wait for the actual watch, then use a metadata change as
     // an ordered end marker. Even a read followed by discarding the result fails.
@@ -182,6 +186,12 @@ fn unknown_output_is_quoted_without_guessing() {
     );
     assert_eq!(v["kind"], "malformed-response");
     assert!(v["message"].as_str().unwrap().contains("Changed format"));
+}
+
+#[test]
+fn success_text_on_a_failed_exit_is_not_a_reading() {
+    let v = run(&fixture("failed"), &format!("{TEAM}; exit 1"), false);
+    assert_eq!(v["kind"], "malformed-response");
 }
 
 #[test]
