@@ -154,10 +154,28 @@ fn main() -> Result<()> {
         }
 
         Command::Refresh { probe, scheduled } => {
-            let probes: Vec<Probe> = discover::discover()
-                .into_iter()
-                .filter(|p| probe.as_ref().map(|want| &p.name == want).unwrap_or(true))
-                .collect();
+            let discovered = discover::discover();
+            let probes: Vec<Probe> = match probe {
+                Some(want) => {
+                    if !discovered.iter().any(|p| p.name == want) {
+                        if discovered.is_empty() {
+                            color_eyre::eyre::bail!(
+                                "unknown probe `{}`: no probes found on PATH",
+                                want
+                            );
+                        }
+                        let known: Vec<&str> =
+                            discovered.iter().map(|p| p.name.as_str()).collect();
+                        color_eyre::eyre::bail!(
+                            "unknown probe `{}` (known probes: {})",
+                            want,
+                            known.join(", ")
+                        );
+                    }
+                    discovered.into_iter().filter(|p| p.name == want).collect()
+                }
+                None => discovered,
+            };
 
             if probes.is_empty() {
                 println!("No matching probes on PATH.");
