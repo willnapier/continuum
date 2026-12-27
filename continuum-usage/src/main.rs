@@ -67,11 +67,36 @@ enum Command {
 fn main() -> Result<()> {
     color_eyre::install()?;
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Status);
+    let explicit_probes: Option<Vec<Probe>> = match &command {
+        Command::Refresh {
+            probe: Some(want), ..
+        } => {
+            let discovered = discover::discover();
+            if !discovered.iter().any(|p| p.name == *want) {
+                if discovered.is_empty() {
+                    color_eyre::eyre::bail!(
+                        "unknown probe `{}`: no probes found on PATH",
+                        want
+                    );
+                }
+                let known: Vec<&str> =
+                    discovered.iter().map(|p| p.name.as_str()).collect();
+                color_eyre::eyre::bail!(
+                    "unknown probe `{}` (known probes: {})",
+                    want,
+                    known.join(", ")
+                );
+            }
+            Some(discovered.into_iter().filter(|p| p.name == *want).collect())
+        }
+        _ => None,
+    };
     let store = Store::open_default()?;
     let policy = Policy::default();
     let now = chrono::Utc::now().timestamp();
 
-    match cli.command.unwrap_or(Command::Status) {
+    match command {
         Command::Status => {
             // Readings, not cadence markers — a skip means the existing reading
             // is still fresh, so blanking the view would be backwards.
@@ -153,29 +178,8 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Refresh { probe, scheduled } => {
-            let discovered = discover::discover();
-            let probes: Vec<Probe> = match probe {
-                Some(want) => {
-                    if !discovered.iter().any(|p| p.name == want) {
-                        if discovered.is_empty() {
-                            color_eyre::eyre::bail!(
-                                "unknown probe `{}`: no probes found on PATH",
-                                want
-                            );
-                        }
-                        let known: Vec<&str> =
-                            discovered.iter().map(|p| p.name.as_str()).collect();
-                        color_eyre::eyre::bail!(
-                            "unknown probe `{}` (known probes: {})",
-                            want,
-                            known.join(", ")
-                        );
-                    }
-                    discovered.into_iter().filter(|p| p.name == want).collect()
-                }
-                None => discovered,
-            };
+        Command::Refresh { scheduled, .. } => {
+            let probes = explicit_probes.unwrap_or_else(discover::discover);
 
             if probes.is_empty() {
                 println!("No matching probes on PATH.");
