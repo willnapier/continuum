@@ -13,7 +13,7 @@
 //!    machines whose observations are interleaved, from which any per-machine
 //!    rate is wrong in a way that looks fine. Failure to resolve now quarantines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,9 @@ use color_eyre::eyre::{bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::envelope::{Observation, SideEffect, StoredObservation};
+use crate::envelope::{
+    FailureKind, MeterScope, Observation, Outcome, SideEffect, StoredObservation,
+};
 
 /// Rows whose machine could not be resolved land here and are excluded from
 /// every aggregation. Never merged back.
@@ -318,10 +320,11 @@ impl Store {
     /// machine the sequence is monotonic, which is the only sound ordering we
     /// have — probe clocks are advisory and machine clocks skew.
     pub fn latest_per_probe(&self) -> Result<BTreeMap<String, StoredObservation>> {
-        Ok(newest_by_probe(self.read_all()?.rows.into_iter()))
+        Ok(newest_by_probe(self.read_all()?.rows.into_iter(), None))
     }
 
-    /// The newest *reading* per probe — bookkeeping failures excluded.
+    /// The newest *reading* per probe, as this machine should see it —
+    /// bookkeeping failures excluded.
     ///
     /// A cadence skip, or a credential that is merely waiting for its owning
     /// tool to renew it, is bookkeeping, not a measurement. Letting either
@@ -329,13 +332,82 @@ impl Store {
     /// when the existing reading is the best information there is. Genuine
     /// faults (`FailureKind::is_fault`) still displace it, because a rejected
     /// token or an outage is news.
+    ///
+    /// News on the machine it happened to, that is: see
+    /// [`Self::latest_reading_per_probe_for`] for what crosses between machines.
     pub fn latest_reading_per_probe(&self) -> Result<BTreeMap<String, StoredObservation>> {
-        Ok(newest_by_probe(self.read_all()?.rows.into_iter().filter(|row| {
-            match &row.observation.outcome {
-                crate::envelope::Outcome::Failure { kind, .. } => kind.is_fault(),
-                crate::envelope::Outcome::Ok { .. } => true,
+        self.latest_reading_per_probe_for(Self::machine_id().as_deref())
+    }
+
+    /// The newest reading per probe as `host` should see it.
+    ///
+    /// The store holds every machine's rows, but most failures describe only
+    /// the machine they happened on: a locked keychain, a dropped network, an
+    /// outdated binary. Such a row must not hide another machine's good
+    /// reading, and one machine's passing smoke test must not hide another's
+    /// refusal. So `host` sees all of its own readings, and of another
+    /// machine's only what is true of the account:
+    ///
+    /// - a successful `Account`-scoped reading;
+    /// - `QuotaDenied`, whatever its scope, because the allowance is shared;
+    /// - any other `Account`-scoped fault, but only for a probe `host` has no
+    ///   row for at all. A machine that runs the probe has its own evidence.
+    ///
+    /// Another machine's failure stops counting once that machine has since
+    /// succeeded at the same probe. The success may be `Machine`-scoped and so
+    /// not be visible to `host`; without this check the failure it ended would
+    /// stand here until `host` next ran the probe, or for ever if it never does.
+    ///
+    /// `None` (identity unresolved) gives the unscoped view: the newest reading
+    /// from any machine.
+    pub fn latest_reading_per_probe_for(
+        &self,
+        host: Option<&str>,
+    ) -> Result<BTreeMap<String, StoredObservation>> {
+        let rows = self.read_all()?.rows;
+        let Some(me) = host else {
+            return Ok(newest_by_probe(rows.into_iter().filter(is_reading), None));
+        };
+
+        // Any row counts here, bookkeeping included: it shows `me` runs the probe.
+        let mut my_probes: BTreeSet<String> = BTreeSet::new();
+        // Each other machine's last success, by (machine, probe).
+        let mut last_ok: BTreeMap<(String, String), (i64, u64)> = BTreeMap::new();
+        for row in &rows {
+            let probe = &row.observation.probe.name;
+            if row.machine_id == me {
+                my_probes.insert(probe.clone());
+            } else if matches!(row.observation.outcome, Outcome::Ok { .. }) {
+                let at = (row.ingested_at_unix, row.sequence);
+                last_ok
+                    .entry((row.machine_id.clone(), probe.clone()))
+                    .and_modify(|seen| *seen = at.max(*seen))
+                    .or_insert(at);
             }
-        })))
+        }
+
+        let visible = |row: &StoredObservation| {
+            if row.machine_id == me {
+                return true;
+            }
+            let account = row.observation.scope == MeterScope::Account;
+            let probe = &row.observation.probe.name;
+            match &row.observation.outcome {
+                Outcome::Ok { .. } => account,
+                Outcome::Failure { kind, .. } => {
+                    let recovered = last_ok
+                        .get(&(row.machine_id.clone(), probe.clone()))
+                        .is_some_and(|ok| *ok > (row.ingested_at_unix, row.sequence));
+                    !recovered
+                        && (*kind == FailureKind::QuotaDenied
+                            || (account && !my_probes.contains(probe)))
+                }
+            }
+        };
+        Ok(newest_by_probe(
+            rows.into_iter().filter(|row| is_reading(row) && visible(row)),
+            Some(me),
+        ))
     }
 
     // -- probe metadata ------------------------------------------------------
@@ -565,18 +637,35 @@ fn rewrite_machine_id(path: &Path, folded: &str) -> Result<usize> {
     Ok(changed)
 }
 
+/// A measurement or a genuine fault, as opposed to bookkeeping.
+fn is_reading(row: &StoredObservation) -> bool {
+    match &row.observation.outcome {
+        Outcome::Failure { kind, .. } => kind.is_fault(),
+        Outcome::Ok { .. } => true,
+    }
+}
+
 /// Keep the newest row per probe, ordered by ingest time then sequence.
+///
+/// Sequences count per machine, so they say nothing about two machines' rows
+/// from the same second. There `host`'s own row wins, when a host is given.
 fn newest_by_probe(
     rows: impl Iterator<Item = StoredObservation>,
+    host: Option<&str>,
 ) -> BTreeMap<String, StoredObservation> {
+    let rank = |row: &StoredObservation| {
+        (
+            row.ingested_at_unix,
+            host == Some(row.machine_id.as_str()),
+            row.sequence,
+        )
+    };
     let mut out: BTreeMap<String, StoredObservation> = BTreeMap::new();
     for row in rows {
         let key = row.observation.probe.name.clone();
         let newer = match out.get(&key) {
             None => true,
-            Some(existing) => {
-                (row.ingested_at_unix, row.sequence) > (existing.ingested_at_unix, existing.sequence)
-            }
+            Some(existing) => rank(&row) > rank(existing),
         };
         if newer {
             out.insert(key, row);
@@ -931,6 +1020,199 @@ mod tests {
             reading["claude"].observation.outcome,
             crate::envelope::Outcome::Failure { kind: FailureKind::InvalidCredentials, .. }
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // -- two machines, one store ---------------------------------------------
+
+    fn ok(probe: &str, scope: MeterScope) -> Observation {
+        let mut obs = Observation::ok(probe, "0.1.0", "vendor", SideEffect::Passive, vec![]);
+        obs.scope = scope;
+        obs
+    }
+
+    /// As probes emit it: `Observation::failure` leaves the scope at `Machine`.
+    fn failed(probe: &str, kind: FailureKind) -> Observation {
+        Observation::failure(probe, "0.1.0", "vendor", kind, "invented")
+    }
+
+    fn account_failed(probe: &str, kind: FailureKind) -> Observation {
+        let mut obs = failed(probe, kind);
+        obs.scope = MeterScope::Account;
+        obs
+    }
+
+    /// Add one row to `machine`'s log at a chosen time, as Syncthing would
+    /// deliver it. `append` can only write as this machine, now.
+    fn put(store: &Store, machine: &str, at: i64, sequence: u64, observation: Observation) {
+        store.ensure_dirs().unwrap();
+        let row = StoredObservation {
+            observation,
+            machine_id: machine.to_string(),
+            sequence,
+            ingested_at: chrono::DateTime::from_timestamp(at, 0).unwrap().to_rfc3339(),
+            ingested_at_unix: at,
+        };
+        let path = store.observations_dir().join(format!("{machine}.jsonl"));
+        append_line(&path, &serde_json::to_string(&row).unwrap()).unwrap();
+    }
+
+    /// Which row `host` sees for `probe`: the machine it came from, and the
+    /// failure kind (`None` for a success).
+    fn seen(store: &Store, host: Option<&str>, probe: &str) -> Option<(String, Option<FailureKind>)> {
+        let mut latest = store.latest_reading_per_probe_for(host).unwrap();
+        latest.remove(probe).map(|row| {
+            let kind = match row.observation.outcome {
+                Outcome::Failure { kind, .. } => Some(kind),
+                Outcome::Ok { .. } => None,
+            };
+            (row.machine_id, kind)
+        })
+    }
+
+    fn from(machine: &str, kind: Option<FailureKind>) -> Option<(String, Option<FailureKind>)> {
+        Some((machine.to_string(), kind))
+    }
+
+    #[test]
+    fn another_machines_local_fault_does_not_hide_this_machines_reading() {
+        for kind in [
+            FailureKind::InvalidCredentials,
+            FailureKind::NetworkFailure,
+            FailureKind::MalformedResponse,
+            FailureKind::ProviderOutage,
+            FailureKind::RequestRefused,
+            FailureKind::Unknown,
+        ] {
+            let root = tmp_root("hostfault");
+            let store = Store::new(&root);
+            put(&store, "host-a", 100, 1, ok("grok", MeterScope::Account));
+            put(&store, "host-b", 200, 1, failed("grok", kind));
+
+            assert_eq!(seen(&store, Some("host-a"), "grok"), from("host-a", None), "{kind:?}");
+            // On the machine it happened to, the fault is news.
+            assert_eq!(seen(&store, Some("host-b"), "grok"), from("host-b", Some(kind)));
+            // With no identity to scope by, the newest row wins, as before.
+            assert_eq!(seen(&store, None, "grok"), from("host-b", Some(kind)));
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn the_default_view_is_scoped_to_this_machine() {
+        let root = tmp_root("hostdefault");
+        let store = Store::new(&root);
+        let me = Store::machine_id().unwrap();
+        put(&store, &me, 100, 1, ok("grok", MeterScope::Account));
+        put(&store, "host-b", 200, 1, failed("grok", FailureKind::InvalidCredentials));
+
+        let latest = store.latest_reading_per_probe().unwrap();
+        assert_eq!(latest["grok"].machine_id, me);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn machine_scoped_probes_do_not_overwrite_each_other() {
+        let root = tmp_root("hostsmoke");
+        let store = Store::new(&root);
+        let refused = Some(FailureKind::RequestRefused);
+        put(&store, "host-a", 100, 1, failed("grok-smoke", FailureKind::RequestRefused));
+        put(&store, "host-b", 200, 1, ok("grok-smoke", MeterScope::Machine));
+        // A pass elsewhere does not clear a refusal here...
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), from("host-a", refused));
+        assert_eq!(seen(&store, Some("host-b"), "grok-smoke"), from("host-b", None));
+
+        // ...and a refusal elsewhere does not spoil a pass here.
+        put(&store, "host-a", 300, 2, failed("grok-smoke", FailureKind::RequestRefused));
+        assert_eq!(seen(&store, Some("host-b"), "grok-smoke"), from("host-b", None));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_account_reading_is_shared_between_machines() {
+        let root = tmp_root("hostshared");
+        let store = Store::new(&root);
+        // host-a never runs this one.
+        put(&store, "host-b", 200, 1, ok("antigravity", MeterScope::Account));
+        // host-a's credential for this one is waiting to be renewed.
+        put(&store, "host-a", 100, 1, ok("claude", MeterScope::Account));
+        put(&store, "host-a", 150, 2, failed("claude", FailureKind::StaleCredentials));
+        put(&store, "host-b", 200, 2, ok("claude", MeterScope::Account));
+
+        assert_eq!(seen(&store, Some("host-a"), "antigravity"), from("host-b", None));
+        assert_eq!(seen(&store, Some("host-a"), "claude"), from("host-b", None));
+
+        // The reading still stands after host-b itself breaks.
+        put(&store, "host-b", 300, 3, failed("claude", FailureKind::NetworkFailure));
+        assert_eq!(seen(&store, Some("host-a"), "claude"), from("host-b", None));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_exhausted_quota_is_news_on_every_machine() {
+        let root = tmp_root("hostquota");
+        let store = Store::new(&root);
+        put(&store, "host-a", 100, 1, ok("claude", MeterScope::Account));
+        put(&store, "host-b", 200, 1, failed("claude", FailureKind::QuotaDenied));
+        assert_eq!(
+            seen(&store, Some("host-a"), "claude"),
+            from("host-b", Some(FailureKind::QuotaDenied))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_quota_denial_ends_when_its_own_machine_recovers() {
+        let root = tmp_root("hostrecovered");
+        let store = Store::new(&root);
+        // Smoke passes are `Machine`-scoped, so host-a never sees the recovery
+        // row itself. The denial must not outlive it all the same.
+        put(&store, "host-a", 100, 1, ok("grok-smoke", MeterScope::Machine));
+        for probe in ["grok-smoke", "codex-smoke"] {
+            put(&store, "host-b", 200, 1, failed(probe, FailureKind::QuotaDenied));
+            // Same second: within one machine the sequence decides.
+            put(&store, "host-b", 200, 2, ok(probe, MeterScope::Machine));
+        }
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), from("host-a", None));
+        assert_eq!(seen(&store, Some("host-a"), "codex-smoke"), None);
+
+        // A denial after the recovery counts again.
+        put(&store, "host-b", 300, 3, failed("grok-smoke", FailureKind::QuotaDenied));
+        assert_eq!(
+            seen(&store, Some("host-a"), "grok-smoke"),
+            from("host-b", Some(FailureKind::QuotaDenied))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_account_fault_is_shared_only_with_machines_that_never_run_the_probe() {
+        let root = tmp_root("hostremoteonly");
+        let store = Store::new(&root);
+        let outage = FailureKind::ProviderOutage;
+        put(&store, "host-b", 200, 1, account_failed("antigravity", outage));
+        assert_eq!(
+            seen(&store, Some("host-a"), "antigravity"),
+            from("host-b", Some(outage))
+        );
+
+        // Even a bookkeeping row shows that host-a runs the probe itself.
+        put(&store, "host-a", 100, 1, failed("claude", FailureKind::StaleCredentials));
+        put(&store, "host-b", 200, 2, account_failed("claude", outage));
+        assert_eq!(seen(&store, Some("host-a"), "claude"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn in_a_same_second_tie_this_machines_row_wins() {
+        let root = tmp_root("hosttie");
+        let store = Store::new(&root);
+        // Sequences count per machine, so host-b's 900 is not later than 7.
+        put(&store, "host-a", 100, 6, failed("grok", FailureKind::NetworkFailure));
+        put(&store, "host-a", 100, 7, ok("grok", MeterScope::Account));
+        put(&store, "host-b", 100, 900, ok("grok", MeterScope::Account));
+        assert_eq!(seen(&store, Some("host-a"), "grok"), from("host-a", None));
+        assert_eq!(seen(&store, Some("host-b"), "grok"), from("host-b", None));
         let _ = fs::remove_dir_all(&root);
     }
 
