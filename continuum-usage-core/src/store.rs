@@ -351,12 +351,25 @@ impl Store {
     /// - a successful `Account`-scoped reading;
     /// - `QuotaDenied`, whatever its scope, because the allowance is shared;
     /// - any other `Account`-scoped fault, but only for a probe `host` has no
-    ///   row for at all. A machine that runs the probe has its own evidence.
+    ///   row for at all. Any row, bookkeeping included, shows that `host` runs
+    ///   the probe itself.
     ///
     /// Another machine's failure stops counting once that machine has since
     /// succeeded at the same probe. The success may be `Machine`-scoped and so
     /// not be visible to `host`; without this check the failure it ended would
     /// stand here until `host` next ran the probe, or for ever if it never does.
+    /// Only the machine that failed can end its failure this way. A third
+    /// machine's `Machine`-scoped pass does not: it proves nothing about the
+    /// first, and two machines' rows have no sound order.
+    ///
+    /// "Since" means later in that machine's own log, which has one writer and
+    /// is only appended to. The clock can be set back, and the sequence starts
+    /// again at 1 if its counter file is lost; the order of the lines survives
+    /// both. While the counter lasts it is the same order as the sequence,
+    /// because a row is numbered and appended under one lock.
+    ///
+    /// Two other machines' rows from the same second are still decided by
+    /// sequence, as before, although their sequences are unrelated.
     ///
     /// `None` (identity unresolved) gives the unscoped view: the newest reading
     /// from any machine.
@@ -369,24 +382,20 @@ impl Store {
             return Ok(newest_by_probe(rows.into_iter().filter(is_reading), None));
         };
 
-        // Any row counts here, bookkeeping included: it shows `me` runs the probe.
         let mut my_probes: BTreeSet<String> = BTreeSet::new();
-        // Each other machine's last success, by (machine, probe).
-        let mut last_ok: BTreeMap<(String, String), (i64, u64)> = BTreeMap::new();
-        for row in &rows {
+        // Where each other machine's last success stands in `rows`, by
+        // (machine, probe). `read_all` keeps the order of the lines in a log.
+        let mut last_ok: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (at, row) in rows.iter().enumerate() {
             let probe = &row.observation.probe.name;
             if row.machine_id == me {
                 my_probes.insert(probe.clone());
             } else if matches!(row.observation.outcome, Outcome::Ok { .. }) {
-                let at = (row.ingested_at_unix, row.sequence);
-                last_ok
-                    .entry((row.machine_id.clone(), probe.clone()))
-                    .and_modify(|seen| *seen = at.max(*seen))
-                    .or_insert(at);
+                last_ok.insert((row.machine_id.clone(), probe.clone()), at);
             }
         }
 
-        let visible = |row: &StoredObservation| {
+        let visible = |at: usize, row: &StoredObservation| {
             if row.machine_id == me {
                 return true;
             }
@@ -395,17 +404,22 @@ impl Store {
             match &row.observation.outcome {
                 Outcome::Ok { .. } => account,
                 Outcome::Failure { kind, .. } => {
-                    let recovered = last_ok
-                        .get(&(row.machine_id.clone(), probe.clone()))
-                        .is_some_and(|ok| *ok > (row.ingested_at_unix, row.sequence));
-                    !recovered
-                        && (*kind == FailureKind::QuotaDenied
-                            || (account && !my_probes.contains(probe)))
+                    let shared = *kind == FailureKind::QuotaDenied
+                        || (account && !my_probes.contains(probe));
+                    let recovered = || {
+                        last_ok
+                            .get(&(row.machine_id.clone(), probe.clone()))
+                            .is_some_and(|ok| *ok > at)
+                    };
+                    shared && !recovered()
                 }
             }
         };
         Ok(newest_by_probe(
-            rows.into_iter().filter(|row| is_reading(row) && visible(row)),
+            rows.into_iter()
+                .enumerate()
+                .filter(|(at, row)| is_reading(row) && visible(*at, row))
+                .map(|(_, row)| row),
             Some(me),
         ))
     }
@@ -1165,23 +1179,95 @@ mod tests {
     fn a_quota_denial_ends_when_its_own_machine_recovers() {
         let root = tmp_root("hostrecovered");
         let store = Store::new(&root);
+        let denied = Some(FailureKind::QuotaDenied);
         // Smoke passes are `Machine`-scoped, so host-a never sees the recovery
         // row itself. The denial must not outlive it all the same.
         put(&store, "host-a", 100, 1, ok("grok-smoke", MeterScope::Machine));
-        for probe in ["grok-smoke", "codex-smoke"] {
-            put(&store, "host-b", 200, 1, failed(probe, FailureKind::QuotaDenied));
-            // Same second: within one machine the sequence decides.
-            put(&store, "host-b", 200, 2, ok(probe, MeterScope::Machine));
-        }
+        put(&store, "host-b", 200, 1, failed("grok-smoke", FailureKind::QuotaDenied));
+        put(&store, "host-b", 200, 2, failed("codex-smoke", FailureKind::QuotaDenied));
+        put(&store, "host-b", 200, 3, ok("grok-smoke", MeterScope::Machine));
         assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), from("host-a", None));
+        // A success at one probe says nothing about the other.
+        assert_eq!(seen(&store, Some("host-a"), "codex-smoke"), from("host-b", denied));
+
+        put(&store, "host-b", 200, 4, ok("codex-smoke", MeterScope::Machine));
         assert_eq!(seen(&store, Some("host-a"), "codex-smoke"), None);
 
-        // A denial after the recovery counts again.
-        put(&store, "host-b", 300, 3, failed("grok-smoke", FailureKind::QuotaDenied));
+        // A denial after the recovery counts again, even in the same second.
+        put(&store, "host-b", 200, 5, failed("grok-smoke", FailureKind::QuotaDenied));
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), from("host-b", denied));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_denial_after_a_success_counts_though_the_clock_was_set_back() {
+        let root = tmp_root("hostclockdenied");
+        let store = Store::new(&root);
+        put(&store, "host-b", 201, 41, ok("grok-smoke", MeterScope::Machine));
+        put(&store, "host-b", 200, 42, failed("grok-smoke", FailureKind::QuotaDenied));
         assert_eq!(
             seen(&store, Some("host-a"), "grok-smoke"),
             from("host-b", Some(FailureKind::QuotaDenied))
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_success_after_a_denial_ends_it_though_the_clock_was_set_back() {
+        let root = tmp_root("hostclockok");
+        let store = Store::new(&root);
+        put(&store, "host-b", 201, 41, failed("grok-smoke", FailureKind::QuotaDenied));
+        put(&store, "host-b", 200, 42, ok("grok-smoke", MeterScope::Machine));
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_survives_a_restarted_sequence() {
+        let root = tmp_root("hostrestart");
+        let store = Store::new(&root);
+        put(&store, "host-b", 100, 900, failed("grok-smoke", FailureKind::QuotaDenied));
+        put(&store, "host-b", 100, 901, ok("codex-smoke", MeterScope::Machine));
+        // host-b loses its counter file here.
+        put(&store, "host-b", 200, 1, ok("grok-smoke", MeterScope::Machine));
+        put(&store, "host-b", 200, 2, failed("codex-smoke", FailureKind::QuotaDenied));
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), None);
+        assert_eq!(
+            seen(&store, Some("host-a"), "codex-smoke"),
+            from("host-b", Some(FailureKind::QuotaDenied))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_lost_counter_file_restarts_the_sequence() {
+        // Why recovery does not rest on the sequence.
+        let root = tmp_root("lostcounter");
+        let store = Store::new(&root);
+        let add = || {
+            store.append(ok("codex", MeterScope::Machine)).unwrap().sequence
+        };
+        assert_eq!((add(), add()), (1, 2));
+        let machine = Store::machine_id().unwrap();
+        fs::remove_file(root.join("state").join(format!("sequence-{machine}"))).unwrap();
+        assert_eq!(add(), 1);
+        // The log still holds its rows in the order they were written.
+        let order: Vec<u64> = store.read_all().unwrap().rows.iter().map(|r| r.sequence).collect();
+        assert_eq!(order, [1, 2, 1]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_third_machines_pass_does_not_end_a_denial() {
+        let root = tmp_root("hostthird");
+        let store = Store::new(&root);
+        let denied = Some(FailureKind::QuotaDenied);
+        put(&store, "host-b", 100, 1, failed("grok-smoke", FailureKind::QuotaDenied));
+        put(&store, "host-c", 200, 1, failed("grok-smoke", FailureKind::QuotaDenied));
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), from("host-c", denied));
+        // host-c's pass ends its own denial, and host-b's shows again.
+        put(&store, "host-c", 300, 2, ok("grok-smoke", MeterScope::Machine));
+        assert_eq!(seen(&store, Some("host-a"), "grok-smoke"), from("host-b", denied));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1213,6 +1299,34 @@ mod tests {
         put(&store, "host-b", 100, 900, ok("grok", MeterScope::Account));
         assert_eq!(seen(&store, Some("host-a"), "grok"), from("host-a", None));
         assert_eq!(seen(&store, Some("host-b"), "grok"), from("host-b", None));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn without_a_host_rows_are_ranked_as_before() {
+        let root = tmp_root("hostnone");
+        let store = Store::new(&root);
+        // The row chosen, by machine and sequence, in both unscoped views.
+        let chosen = || {
+            let pick = |mut latest: BTreeMap<String, StoredObservation>| {
+                let row = latest.remove("grok").unwrap();
+                (row.machine_id, row.sequence)
+            };
+            let reading = pick(store.latest_reading_per_probe_for(None).unwrap());
+            assert_eq!(reading, pick(store.latest_per_probe().unwrap()));
+            reading
+        };
+        put(&store, "host-a", 100, 1, ok("grok", MeterScope::Account));
+        put(&store, "host-a", 100, 2, ok("grok", MeterScope::Account));
+        assert_eq!(chosen(), ("host-a".to_string(), 2));
+        // An exact tie keeps the row read first: files are read by name.
+        put(&store, "host-b", 100, 2, ok("grok", MeterScope::Account));
+        assert_eq!(chosen(), ("host-a".to_string(), 2));
+        // Otherwise the higher sequence wins, whichever machine it is from.
+        put(&store, "host-b", 100, 3, ok("grok", MeterScope::Account));
+        assert_eq!(chosen(), ("host-b".to_string(), 3));
+        // A third machine sees a tie between those two decided the same way.
+        assert_eq!(seen(&store, Some("host-c"), "grok"), from("host-b", None));
         let _ = fs::remove_dir_all(&root);
     }
 
