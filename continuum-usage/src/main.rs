@@ -11,7 +11,7 @@ use color_eyre::eyre::Result;
 
 use continuum_usage_core::{
     discover::{self, Probe},
-    envelope::{FailureKind, Outcome},
+    envelope::{FailureKind, Outcome, SideEffect},
     policy::{self, Policy},
     notify::{self, DedupLog},
     render,
@@ -42,6 +42,9 @@ enum Command {
         /// it stops a quota-consuming probe being driven like a file reader.
         #[arg(long)]
         scheduled: bool,
+        /// Show which probes would run or be skipped; no probe is started and nothing is stored.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Only what is worth interrupting for.
     Alerts,
@@ -178,7 +181,7 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Refresh { scheduled, .. } => {
+        Command::Refresh { scheduled, dry_run, .. } => {
             let probes = explicit_probes.unwrap_or_else(discover::discover);
 
             if probes.is_empty() {
@@ -187,6 +190,33 @@ fn main() -> Result<()> {
             }
 
             let meta = store.probe_meta();
+            if dry_run {
+                let explicit = !scheduled;
+                let mut would_run = 0usize;
+                let mut would_skip = 0usize;
+                for p in &probes {
+                    let probe_meta = meta.get(&p.name);
+                    let cost = cost_label(probe_meta.and_then(|m| m.last_side_effect));
+                    match discover::may_run(probe_meta, &policy, now, explicit) {
+                        Ok(()) => {
+                            println!("{:<10} would run; last known cost: {cost}", p.name);
+                            would_run += 1;
+                        }
+                        Err(wait) => {
+                            println!(
+                                "{:<10} would be skipped for another {wait} s; last known cost: {cost}",
+                                p.name
+                            );
+                            would_skip += 1;
+                        }
+                    }
+                }
+                println!(
+                    "Dry run: {would_run} would run, {would_skip} would be skipped. No probe was started and nothing was stored."
+                );
+                return Ok(());
+            }
+
             let previous = store.latest_per_probe()?;
             for p in &probes {
                 // An explicit refresh is the user asking; a scheduled run is not.
@@ -311,6 +341,16 @@ fn outcome_summary(outcome: &Outcome) -> String {
     }
 }
 
+fn cost_label(side_effect: Option<SideEffect>) -> &'static str {
+    match side_effect {
+        Some(SideEffect::Passive) => "passive",
+        Some(SideEffect::RequestConsuming) => "request-consuming",
+        Some(SideEffect::QuotaConsuming) => "quota-consuming",
+        Some(SideEffect::Chargeable) => "chargeable",
+        None => "unknown",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,7 +380,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Some(Command::Refresh { probe, scheduled }) => {
+            Some(Command::Refresh { probe, scheduled, .. }) => {
                 assert_eq!(probe.as_deref(), Some("claude"));
                 assert!(scheduled);
             }
@@ -352,7 +392,7 @@ mod tests {
     fn refresh_defaults() {
         let cli = Cli::try_parse_from(["usagewatch", "refresh"]).unwrap();
         match cli.command {
-            Some(Command::Refresh { probe, scheduled }) => {
+            Some(Command::Refresh { probe, scheduled, .. }) => {
                 assert_eq!(probe, None);
                 assert!(!scheduled);
             }
